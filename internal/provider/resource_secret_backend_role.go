@@ -56,6 +56,9 @@ func (r *secretBackendRoleResource) Schema(_ context.Context, _ resource.SchemaR
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
 				},
+				Validators: []validator.String{
+					stringCheck{description: "must be a mount path without leading or trailing '/'", check: checkMountPath},
+				},
 			},
 			"name": schema.StringAttribute{
 				Description: "Name of the role. Lower case word characters, '.', '@' or '-'.",
@@ -195,8 +198,10 @@ func (r *secretBackendRoleResource) Create(ctx context.Context, req resource.Cre
 		resp.Diagnostics.AddError("failed to create pdbmux role", err.Error())
 		return
 	}
-	resp.Diagnostics.Append(r.readInto(ctx, &plan)...)
-	if resp.Diagnostics.HasError() {
+	written := plan
+	if d := r.readInto(ctx, &plan); d.HasError() {
+		resp.Diagnostics.Append(d...)
+		resp.Diagnostics.Append(resp.State.Set(ctx, written)...)
 		return
 	}
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
@@ -260,7 +265,7 @@ func (r *secretBackendRoleResource) Delete(ctx context.Context, req resource.Del
 
 func (r *secretBackendRoleResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
 	backend, name, ok := splitBackendName(req.ID, "roles")
-	if !ok {
+	if !ok || checkMountPath(backend) != nil {
 		resp.Diagnostics.AddError(
 			"invalid import ID",
 			fmt.Sprintf("expected \"<backend>/roles/<name>\", got %q", req.ID),

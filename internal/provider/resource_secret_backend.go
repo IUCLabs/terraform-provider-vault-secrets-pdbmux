@@ -308,7 +308,12 @@ func (r *secretBackendResource) Delete(ctx context.Context, req resource.DeleteR
 }
 
 func (r *secretBackendResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("path"), strings.Trim(req.ID, "/"))...)
+	id := strings.Trim(req.ID, "/")
+	if err := checkMountPath(id); err != nil {
+		resp.Diagnostics.AddError("invalid import ID", fmt.Sprintf("expected a mount path, got %q: %s", req.ID, err))
+		return
+	}
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("path"), id)...)
 }
 
 // configData always sends ca_cert: the engine keeps omitted fields on update,

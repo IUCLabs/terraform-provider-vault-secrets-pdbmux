@@ -24,7 +24,9 @@ type fakeVault struct {
 	tunes  []map[string]interface{}
 
 	failWrites   map[string]bool
+	failReads    map[string]bool
 	failUnmounts map[string]bool
+	onWrite      func(path string)
 }
 
 func newFakeVault(t *testing.T) (*fakeVault, *vaultClient) {
@@ -33,6 +35,7 @@ func newFakeVault(t *testing.T) (*fakeVault, *vaultClient) {
 		mounts:       map[string]*fakeMount{},
 		data:         map[string]map[string]interface{}{},
 		failWrites:   map[string]bool{},
+		failReads:    map[string]bool{},
 		failUnmounts: map[string]bool{},
 	}
 	srv := httptest.NewServer(fv)
@@ -41,6 +44,7 @@ func newFakeVault(t *testing.T) (*fakeVault, *vaultClient) {
 	if err != nil {
 		t.Fatalf("newVaultClient: %v", err)
 	}
+	c.api.SetMaxRetries(0)
 	return fv, c
 }
 
@@ -141,6 +145,9 @@ func (f *fakeVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		switch r.Method {
 		case http.MethodPut, http.MethodPost:
+			if f.onWrite != nil {
+				f.onWrite(p)
+			}
 			if f.failWrites[p] {
 				writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"errors": []string{"write failed"}})
 				return
@@ -148,6 +155,10 @@ func (f *fakeVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.data[p] = body
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodGet:
+			if f.failReads[p] {
+				writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"errors": []string{"read failed"}})
+				return
+			}
 			d, ok := f.data[p]
 			if !ok {
 				writeJSON(w, http.StatusNotFound, map[string]interface{}{"errors": []string{}})
