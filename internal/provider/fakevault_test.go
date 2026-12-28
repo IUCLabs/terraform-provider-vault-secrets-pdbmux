@@ -22,17 +22,29 @@ type fakeVault struct {
 	mounts map[string]*fakeMount
 	data   map[string]map[string]interface{}
 	tunes  []map[string]interface{}
+
+	failWrites   map[string]bool
+	failReads    map[string]bool
+	failUnmounts map[string]bool
+	onWrite      func(path string)
 }
 
 func newFakeVault(t *testing.T) (*fakeVault, *vaultClient) {
 	t.Helper()
-	fv := &fakeVault{mounts: map[string]*fakeMount{}, data: map[string]map[string]interface{}{}}
+	fv := &fakeVault{
+		mounts:       map[string]*fakeMount{},
+		data:         map[string]map[string]interface{}{},
+		failWrites:   map[string]bool{},
+		failReads:    map[string]bool{},
+		failUnmounts: map[string]bool{},
+	}
 	srv := httptest.NewServer(fv)
 	t.Cleanup(srv.Close)
 	c, err := newVaultClient(srv.URL, "test-token")
 	if err != nil {
 		t.Fatalf("newVaultClient: %v", err)
 	}
+	c.api.SetMaxRetries(0)
 	return fv, c
 }
 
@@ -118,6 +130,10 @@ func (f *fakeVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			f.mounts[name] = m
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodDelete:
+			if f.failUnmounts[name] {
+				writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"errors": []string{"unmount failed"}})
+				return
+			}
 			delete(f.mounts, name)
 			for k := range f.data {
 				if strings.HasPrefix(k, name+"/") {
@@ -129,9 +145,20 @@ func (f *fakeVault) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	default:
 		switch r.Method {
 		case http.MethodPut, http.MethodPost:
+			if f.onWrite != nil {
+				f.onWrite(p)
+			}
+			if f.failWrites[p] {
+				writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"errors": []string{"write failed"}})
+				return
+			}
 			f.data[p] = body
 			w.WriteHeader(http.StatusNoContent)
 		case http.MethodGet:
+			if f.failReads[p] {
+				writeJSON(w, http.StatusInternalServerError, map[string]interface{}{"errors": []string{"read failed"}})
+				return
+			}
 			d, ok := f.data[p]
 			if !ok {
 				writeJSON(w, http.StatusNotFound, map[string]interface{}{"errors": []string{}})

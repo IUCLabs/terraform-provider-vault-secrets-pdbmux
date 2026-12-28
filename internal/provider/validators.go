@@ -53,6 +53,16 @@ func checkTrimmed(s string) error {
 	return nil
 }
 
+func checkMountPath(s string) error {
+	if s == "" {
+		return fmt.Errorf("mount path must not be empty")
+	}
+	if strings.HasPrefix(s, "/") || strings.HasSuffix(s, "/") {
+		return fmt.Errorf("mount path %q must not have a leading or trailing '/'", s)
+	}
+	return nil
+}
+
 func checkRoleName(s string) error {
 	if s != strings.ToLower(s) {
 		return fmt.Errorf("role name %q must be lower case", s)

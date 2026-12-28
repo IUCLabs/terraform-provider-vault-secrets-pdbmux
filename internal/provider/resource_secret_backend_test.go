@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/schema/validator"
 	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
 	"github.com/hashicorp/terraform-plugin-framework/types"
 	"github.com/hashicorp/terraform-plugin-go/tftypes"
@@ -163,5 +166,43 @@ func TestBackendValidateConfig(t *testing.T) {
 				t.Errorf("error = %v, want %v (%v)", got, tc.wantErr, resp.Diagnostics)
 			}
 		})
+	}
+}
+
+func TestCheckMountPath(t *testing.T) {
+	for _, tc := range []struct {
+		in      string
+		wantErr bool
+	}{
+		{"pdbmux", false},
+		{"team/pdbmux", false},
+		{"", true},
+		{"pdbmux/", true},
+		{"/pdbmux", true},
+		{"/", true},
+	} {
+		if err := checkMountPath(tc.in); (err != nil) != tc.wantErr {
+			t.Errorf("checkMountPath(%q) = %v, wantErr %v", tc.in, err, tc.wantErr)
+		}
+	}
+}
+
+func TestBackendLeaseTTLValidators(t *testing.T) {
+	r := &secretBackendResource{}
+	sch, _ := schemaOf(t, r)
+	for _, attr := range []string{"default_lease_ttl_seconds", "max_lease_ttl_seconds"} {
+		for _, tc := range []struct {
+			v       int64
+			wantErr bool
+		}{{0, false}, {3600, false}, {-1, true}} {
+			a := sch.Schema.Attributes[attr].(schema.Int64Attribute)
+			var resp validator.Int64Response
+			for _, v := range a.Validators {
+				v.ValidateInt64(context.Background(), validator.Int64Request{Path: path.Root(attr), ConfigValue: types.Int64Value(tc.v)}, &resp)
+			}
+			if resp.Diagnostics.HasError() != tc.wantErr {
+				t.Errorf("%s=%d: error = %v, want %v", attr, tc.v, resp.Diagnostics.HasError(), tc.wantErr)
+			}
+		}
 	}
 }

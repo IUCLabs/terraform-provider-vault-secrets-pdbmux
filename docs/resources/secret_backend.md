@@ -37,9 +37,9 @@ resource "pdbmux_secret_backend" "pdbmux" {
 
 ### Required
 
-- `admin_token` (String, Sensitive) pdbmux admin token the engine authenticates with. Write-only; never read back.
+- `admin_token` (String, Sensitive) pdbmux admin token the engine authenticates with. Sensitive; stored in state, never read back from the engine.
 - `base_url` (String) Base URL of the pdbmux deployment (e.g. https://pdbmux.example.com). Must use https unless allow_insecure_http is true.
-- `path` (String) Mount path for the pdbmux secrets engine (e.g. "pdbmux").
+- `path` (String) Mount path for the pdbmux secrets engine (e.g. "pdbmux"), without leading or trailing '/'.
 
 ### Optional
 
@@ -59,7 +59,7 @@ Import is supported using the following syntax:
 The [`terraform import` command](https://developer.hashicorp.com/terraform/cli/commands/import) can be used, for example:
 
 ```shell
-# Import by mount path. admin_token is write-only, so set it in configuration
-# after importing.
+# Import by mount path. admin_token is sensitive; it is stored in state but never
+# read back from the engine, so set it in configuration after importing.
 terraform import pdbmux_secret_backend.pdbmux pdbmux
 ```

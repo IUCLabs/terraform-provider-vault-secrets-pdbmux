@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -282,5 +283,200 @@ func TestSecretBackendResourceCACert(t *testing.T) {
 	}
 	if fv.data["pdbmux/config"]["ca_cert"] != "" {
 		t.Errorf("ca_cert = %v, want \"\" after removal", fv.data["pdbmux/config"]["ca_cert"])
+	}
+}
+
+func TestSecretBackendResourceConfigRemovedOutOfBand(t *testing.T) {
+	ctx := context.Background()
+	fv, c := newFakeVault(t)
+	r := &secretBackendResource{client: c}
+	sch, typ := schemaOf(t, r)
+
+	plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	plan.Set(ctx, backendModel())
+	createResp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &createResp)
+	if createResp.Diagnostics.HasError() {
+		t.Fatalf("create: %v", createResp.Diagnostics)
+	}
+
+	delete(fv.data, "pdbmux/config")
+	readResp := resource.ReadResponse{State: createResp.State}
+	r.Read(ctx, resource.ReadRequest{State: createResp.State}, &readResp)
+	if readResp.Diagnostics.HasError() {
+		t.Fatalf("read: %v", readResp.Diagnostics)
+	}
+	var got secretBackendModel
+	readResp.State.Get(ctx, &got)
+	if !got.BaseURL.IsNull() || !got.AdminToken.IsNull() || !got.MaxTokenTTL.IsNull() ||
+		!got.RequestTimeoutSeconds.IsNull() || !got.AllowInsecureHTTP.IsNull() || !got.CACert.IsNull() {
+		t.Errorf("config attrs should be null after config removal, got %+v", got)
+	}
+	if got.Path.ValueString() != "pdbmux" || got.DefaultLeaseTTL.ValueInt64() != 300 {
+		t.Errorf("mount attrs = %+v", got)
+	}
+
+	updPlan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	updPlan.Set(ctx, backendModel())
+	updResp := resource.UpdateResponse{State: readResp.State}
+	r.Update(ctx, resource.UpdateRequest{Plan: updPlan, State: readResp.State}, &updResp)
+	if updResp.Diagnostics.HasError() {
+		t.Fatalf("update: %v", updResp.Diagnostics)
+	}
+	if cfg := fv.data["pdbmux/config"]; cfg["base_url"] != "https://pdbmux.example.com" || cfg["admin_token"] != "s3cret" {
+		t.Errorf("config not rewritten: %v", cfg)
+	}
+}
+
+func TestSecretBackendResourceCreateRollsBackMount(t *testing.T) {
+	ctx := context.Background()
+	fv, c := newFakeVault(t)
+	fv.failWrites["pdbmux/config"] = true
+	r := &secretBackendResource{client: c}
+	sch, typ := schemaOf(t, r)
+	plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	plan.Set(ctx, backendModel())
+
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	if !resp.Diagnostics.HasError() || resp.Diagnostics.ErrorsCount() != 1 {
+		t.Fatalf("diagnostics = %v, want only the config write error", resp.Diagnostics)
+	}
+	if _, ok := fv.mounts["pdbmux"]; ok {
+		t.Errorf("mount should be rolled back after config write failure")
+	}
+
+	fv.failUnmounts["pdbmux"] = true
+	resp = resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	var rollback bool
+	for _, d := range resp.Diagnostics {
+		if d.Summary() == "failed to roll back pdbmux mount" && strings.Contains(d.Detail(), `"pdbmux"`) {
+			rollback = true
+		}
+	}
+	if !rollback {
+		t.Errorf("diagnostics = %v, want a rollback error naming the mount", resp.Diagnostics)
+	}
+}
+
+func TestSecretBackendImportStateTrimsSlashes(t *testing.T) {
+	ctx := context.Background()
+	r := &secretBackendResource{}
+	sch, typ := schemaOf(t, r)
+	resp := resource.ImportStateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: "team/pdbmux/"}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("import: %v", resp.Diagnostics)
+	}
+	var got secretBackendModel
+	resp.State.Get(ctx, &got)
+	if got.Path.ValueString() != "team/pdbmux" {
+		t.Errorf("imported path = %q, want team/pdbmux", got.Path.ValueString())
+	}
+}
+
+func TestSecretBackendRoleCreateRefusesExisting(t *testing.T) {
+	ctx := context.Background()
+	fv, c := newFakeVault(t)
+	fv.data["pdbmux/roles/janitor"] = map[string]interface{}{"ttl": 60}
+	r := &secretBackendRoleResource{client: c}
+	sch, typ := schemaOf(t, r)
+	plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	if d := plan.Set(ctx, baseRole(t)); d.HasError() {
+		t.Fatalf("plan.Set: %v", d)
+	}
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	if !resp.Diagnostics.HasError() || resp.Diagnostics[0].Summary() != "pdbmux role already exists" {
+		t.Errorf("diagnostics = %v, want pdbmux role already exists", resp.Diagnostics)
+	}
+	if fv.data["pdbmux/roles/janitor"]["ttl"] != 60 {
+		t.Errorf("existing role was overwritten: %v", fv.data["pdbmux/roles/janitor"])
+	}
+}
+
+func TestSecretBackendResourceCreateRollbackSurvivesCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	fv, c := newFakeVault(t)
+	fv.failWrites["pdbmux/config"] = true
+	fv.onWrite = func(p string) {
+		if p == "pdbmux/config" {
+			cancel()
+		}
+	}
+	r := &secretBackendResource{client: c}
+	sch, typ := schemaOf(t, r)
+	plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	plan.Set(ctx, backendModel())
+
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	if ctx.Err() == nil {
+		t.Fatalf("request context should have been cancelled during the config write")
+	}
+	if !resp.Diagnostics.HasError() {
+		t.Fatalf("create should fail when the config write fails")
+	}
+	for _, d := range resp.Diagnostics {
+		if d.Summary() == "failed to roll back pdbmux mount" {
+			t.Errorf("rollback should not inherit the cancelled context: %v", d.Detail())
+		}
+	}
+	if _, ok := fv.mounts["pdbmux"]; ok {
+		t.Errorf("mount should be rolled back after a cancelled config write")
+	}
+}
+
+func TestSecretBackendRoleCreateKeepsStateOnReadBackFailure(t *testing.T) {
+	ctx := context.Background()
+	fv, c := newFakeVault(t)
+	fv.onWrite = func(p string) { fv.failReads[p] = true }
+	r := &secretBackendRoleResource{client: c}
+	sch, typ := schemaOf(t, r)
+	m := baseRole(t)
+	plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	if d := plan.Set(ctx, m); d.HasError() {
+		t.Fatalf("plan.Set: %v", d)
+	}
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	if !resp.Diagnostics.HasError() || resp.Diagnostics[0].Summary() != "failed to read back pdbmux role" {
+		t.Fatalf("diagnostics = %v, want failed to read back pdbmux role", resp.Diagnostics)
+	}
+	if _, ok := fv.data["pdbmux/roles/janitor"]; !ok {
+		t.Fatalf("role should have been written")
+	}
+	if resp.State.Raw.IsNull() {
+		t.Fatalf("state must be set so the written role stays tracked")
+	}
+	var got secretBackendRoleModel
+	resp.State.Get(ctx, &got)
+	if got.Backend.ValueString() != "pdbmux" || got.Name.ValueString() != "janitor" || got.TTL.ValueInt64() != m.TTL.ValueInt64() {
+		t.Errorf("state = %+v, want the planned role", got)
+	}
+}
+
+func TestImportStateRejectsInvalidMountPath(t *testing.T) {
+	ctx := context.Background()
+	br := &secretBackendResource{}
+	bsch, btyp := schemaOf(t, br)
+	for _, id := range []string{"", "/", "//"} {
+		resp := resource.ImportStateResponse{State: tfsdk.State{Schema: bsch.Schema, Raw: tftypes.NewValue(btyp, nil)}}
+		br.ImportState(ctx, resource.ImportStateRequest{ID: id}, &resp)
+		if !resp.Diagnostics.HasError() || resp.Diagnostics[0].Summary() != "invalid import ID" {
+			t.Errorf("backend import %q: diagnostics = %v, want invalid import ID", id, resp.Diagnostics)
+		}
+	}
+
+	rr := &secretBackendRoleResource{}
+	rsch, rtyp := schemaOf(t, rr)
+	for _, id := range []string{"/pdbmux/roles/janitor", "pdbmux//roles/janitor"} {
+		resp := resource.ImportStateResponse{State: tfsdk.State{Schema: rsch.Schema, Raw: tftypes.NewValue(rtyp, nil)}}
+		rr.ImportState(ctx, resource.ImportStateRequest{ID: id}, &resp)
+		if !resp.Diagnostics.HasError() {
+			t.Errorf("role import %q should fail", id)
+		}
 	}
 }
