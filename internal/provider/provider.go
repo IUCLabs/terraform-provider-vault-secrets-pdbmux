@@ -5,6 +5,7 @@ import (
 	"os"
 
 	"github.com/hashicorp/terraform-plugin-framework/datasource"
+	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/provider"
 	"github.com/hashicorp/terraform-plugin-framework/provider/schema"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
@@ -55,6 +56,18 @@ func (p *pdbmuxProvider) Schema(_ context.Context, _ provider.SchemaRequest, res
 func (p *pdbmuxProvider) Configure(ctx context.Context, req provider.ConfigureRequest, resp *provider.ConfigureResponse) {
 	var config pdbmuxProviderModel
 	resp.Diagnostics.Append(req.Config.Get(ctx, &config)...)
+	if resp.Diagnostics.HasError() {
+		return
+	}
+
+	if config.Address.IsUnknown() {
+		resp.Diagnostics.AddAttributeError(path.Root("address"), "unknown Vault address",
+			"The provider \"address\" is not known until apply. Set it to a value known at plan time, or leave it unset to use VAULT_ADDR.")
+	}
+	if config.Token.IsUnknown() {
+		resp.Diagnostics.AddAttributeError(path.Root("token"), "unknown Vault token",
+			"The provider \"token\" is not known until apply. Set it to a value known at plan time, or leave it unset to use VAULT_TOKEN.")
+	}
 	if resp.Diagnostics.HasError() {
 		return
 	}

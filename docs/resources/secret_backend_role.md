@@ -50,7 +50,7 @@ resource "pdbmux_secret_backend_role" "staging_deactivate" {
 - `certname_patterns` (Set of String) Certname globs (Go path.Match syntax) a minted token may act on (non-empty). Lower case, using only a-z, 0-9, '.', '_', '-' and the glob characters *?[]\!^.
 - `name` (String) Name of the role. Lower case word characters, '.', '@' or '-'.
 - `operations` (Set of String) Operations a minted token may perform: a non-empty subset of ca-clean, clean, deactivate, delete. With ca-clean or clean, every certname pattern must be a literal certname or end in a literal domain of at least two labels (e.g. *.example.com).
-- `ttl` (Number) Lease TTL in seconds for tokens minted from this role. Required: the engine would otherwise fall back to the mount's default lease TTL (768h unless tuned), which pdbmux refuses. Must not exceed the backend's max_token_ttl (24h by default); the engine enforces this on write, as the provider cannot check it across resources. Leases are not renewable.
+- `ttl` (Number) Lease TTL in seconds for tokens minted from this role. Required by the engine; must not exceed the backend's max_token_ttl (24h by default), which the engine enforces on write. Leases are not renewable.
 
 ### Optional
 

@@ -103,7 +103,7 @@ func (r *secretBackendRoleResource) Schema(_ context.Context, _ resource.SchemaR
 				},
 			},
 			"ttl": schema.Int64Attribute{
-				Description: "Lease TTL in seconds for tokens minted from this role. Required: the engine would otherwise fall back to the mount's default lease TTL (768h unless tuned), which pdbmux refuses. Must not exceed the backend's max_token_ttl (24h by default); the engine enforces this on write, as the provider cannot check it across resources. Leases are not renewable.",
+				Description: "Lease TTL in seconds for tokens minted from this role. Required by the engine; must not exceed the backend's max_token_ttl (24h by default), which the engine enforces on write. Leases are not renewable.",
 				Required:    true,
 				Validators: []validator.Int64{
 					int64validator.AtLeast(1),
@@ -178,7 +178,20 @@ func (r *secretBackendRoleResource) Create(ctx context.Context, req resource.Cre
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.write(ctx, rolePath(plan.Backend.ValueString(), plan.Name.ValueString()), data); err != nil {
+	p := rolePath(plan.Backend.ValueString(), plan.Name.ValueString())
+	existing, err := r.client.read(ctx, p)
+	if err != nil {
+		resp.Diagnostics.AddError("failed to check for existing pdbmux role", err.Error())
+		return
+	}
+	if existing != nil {
+		resp.Diagnostics.AddError(
+			"pdbmux role already exists",
+			fmt.Sprintf("A role already exists at %q. Import it instead of creating it.", p),
+		)
+		return
+	}
+	if err := r.client.write(ctx, p, data); err != nil {
 		resp.Diagnostics.AddError("failed to create pdbmux role", err.Error())
 		return
 	}

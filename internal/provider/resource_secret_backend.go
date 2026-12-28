@@ -61,10 +61,13 @@ func (r *secretBackendResource) Schema(_ context.Context, _ resource.SchemaReque
 		Description: "Mounts the pdbmux secrets engine and writes its config: the pdbmux base URL, admin token, optional CA certificate, request timeout and pdbmux's max_token_ttl. Leases on minted tokens are not renewable.",
 		Attributes: map[string]schema.Attribute{
 			"path": schema.StringAttribute{
-				Description: "Mount path for the pdbmux secrets engine (e.g. \"pdbmux\").",
+				Description: "Mount path for the pdbmux secrets engine (e.g. \"pdbmux\"), without leading or trailing '/'.",
 				Required:    true,
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.RequiresReplace(),
+				},
+				Validators: []validator.String{
+					stringCheck{description: "must be a mount path without leading or trailing '/'", check: checkMountPath},
 				},
 			},
 			"plugin": schema.StringAttribute{
@@ -87,12 +90,18 @@ func (r *secretBackendResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:    true,
 				Computed:    true,
 				Default:     int64default.StaticInt64(0),
+				Validators: []validator.Int64{
+					int64validator.AtLeast(0),
+				},
 			},
 			"max_lease_ttl_seconds": schema.Int64Attribute{
 				Description: "Maximum lease TTL in seconds for the mount. 0 uses the system default.",
 				Optional:    true,
 				Computed:    true,
 				Default:     int64default.StaticInt64(0),
+				Validators: []validator.Int64{
+					int64validator.AtLeast(0),
+				},
 			},
 			"base_url": schema.StringAttribute{
 				Description: "Base URL of the pdbmux deployment (e.g. https://pdbmux.example.com). Must use https unless allow_insecure_http is true.",
@@ -114,7 +123,7 @@ func (r *secretBackendResource) Schema(_ context.Context, _ resource.SchemaReque
 				},
 			},
 			"admin_token": schema.StringAttribute{
-				Description: "pdbmux admin token the engine authenticates with. Write-only; never read back.",
+				Description: "pdbmux admin token the engine authenticates with. Sensitive; stored in state, never read back from the engine.",
 				Required:    true,
 				Sensitive:   true,
 			},
@@ -169,7 +178,7 @@ func (r *secretBackendResource) Create(ctx context.Context, req resource.CreateR
 		return
 	}
 
-	mountPath := strings.Trim(plan.Path.ValueString(), "/")
+	mountPath := plan.Path.ValueString()
 
 	err := r.client.enableMount(ctx, mountPath, plan.Plugin.ValueString(), plan.Description.ValueString(), leaseConfig(plan, false))
 	if err != nil {
@@ -185,13 +194,16 @@ func (r *secretBackendResource) Create(ctx context.Context, req resource.CreateR
 	}
 
 	if err := r.client.write(ctx, configPath(mountPath), r.configData(plan)); err != nil {
-		// Roll back the mount so we don't leave a half-configured engine.
-		_ = r.client.disableMount(ctx, mountPath)
 		resp.Diagnostics.AddError("failed to write pdbmux config", err.Error())
+		if rbErr := r.client.disableMount(context.WithoutCancel(ctx), mountPath); rbErr != nil {
+			resp.Diagnostics.AddError(
+				"failed to roll back pdbmux mount",
+				fmt.Sprintf("The mount at %q was enabled but its config could not be written, and disabling it again failed: %s. Disable it manually or import it.", mountPath, rbErr),
+			)
+		}
 		return
 	}
 
-	plan.Path = types.StringValue(mountPath)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
 
@@ -202,7 +214,7 @@ func (r *secretBackendResource) Read(ctx context.Context, req resource.ReadReque
 		return
 	}
 
-	mountPath := strings.Trim(state.Path.ValueString(), "/")
+	mountPath := state.Path.ValueString()
 
 	mount, err := r.client.mountInfo(ctx, mountPath)
 	if err != nil {
@@ -225,7 +237,16 @@ func (r *secretBackendResource) Read(ctx context.Context, req resource.ReadReque
 		resp.Diagnostics.AddError("failed to read pdbmux config", err.Error())
 		return
 	}
-	if cfg != nil {
+	if cfg == nil {
+		// Config was removed out of band: null what it held so the next plan
+		// rewrites it.
+		state.BaseURL = types.StringNull()
+		state.AdminToken = types.StringNull()
+		state.CACert = types.StringNull()
+		state.RequestTimeoutSeconds = types.Int64Null()
+		state.AllowInsecureHTTP = types.BoolNull()
+		state.MaxTokenTTL = types.Int64Null()
+	} else {
 		if v, ok := cfg["base_url"].(string); ok {
 			state.BaseURL = types.StringValue(v)
 		}
@@ -241,8 +262,8 @@ func (r *secretBackendResource) Read(ctx context.Context, req resource.ReadReque
 		if v, _ := cfg["ca_cert"].(string); v != "" || !state.CACert.IsNull() {
 			state.CACert = types.StringValue(v)
 		}
+		// admin_token is never returned by the engine; keep the state value.
 	}
-	// admin_token is never returned by the engine; keep the state value.
 
 	resp.Diagnostics.Append(resp.State.Set(ctx, state)...)
 }
@@ -255,7 +276,7 @@ func (r *secretBackendResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	mountPath := strings.Trim(state.Path.ValueString(), "/")
+	mountPath := state.Path.ValueString()
 
 	if !plan.Description.Equal(state.Description) ||
 		!plan.DefaultLeaseTTL.Equal(state.DefaultLeaseTTL) ||
@@ -271,7 +292,6 @@ func (r *secretBackendResource) Update(ctx context.Context, req resource.UpdateR
 		return
 	}
 
-	plan.Path = types.StringValue(mountPath)
 	resp.Diagnostics.Append(resp.State.Set(ctx, plan)...)
 }
 
@@ -281,14 +301,14 @@ func (r *secretBackendResource) Delete(ctx context.Context, req resource.DeleteR
 	if resp.Diagnostics.HasError() {
 		return
 	}
-	if err := r.client.disableMount(ctx, strings.Trim(state.Path.ValueString(), "/")); err != nil {
+	if err := r.client.disableMount(ctx, state.Path.ValueString()); err != nil {
 		resp.Diagnostics.AddError("failed to disable pdbmux secrets engine", err.Error())
 		return
 	}
 }
 
 func (r *secretBackendResource) ImportState(ctx context.Context, req resource.ImportStateRequest, resp *resource.ImportStateResponse) {
-	resource.ImportStatePassthroughID(ctx, path.Root("path"), req, resp)
+	resp.Diagnostics.Append(resp.State.SetAttribute(ctx, path.Root("path"), strings.Trim(req.ID, "/"))...)
 }
 
 // configData always sends ca_cert: the engine keeps omitted fields on update,
