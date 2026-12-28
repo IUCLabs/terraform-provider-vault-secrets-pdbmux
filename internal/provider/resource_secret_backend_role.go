@@ -86,12 +86,12 @@ func (r *secretBackendRoleResource) Schema(_ context.Context, _ resource.SchemaR
 				},
 			},
 			"certname_patterns": schema.SetAttribute{
-				Description: "Certname globs (Go path.Match syntax, lower case, no '/') a minted token may act on (non-empty).",
+				Description: "Certname globs (Go path.Match syntax) a minted token may act on (non-empty). Lower case, using only a-z, 0-9, '.', '_', '-' and the glob characters *?[]\\!^.",
 				ElementType: types.StringType,
 				Required:    true,
 				Validators: []validator.Set{
 					setvalidator.SizeAtLeast(1),
-					setvalidator.ValueStringsAre(stringCheck{description: "must be a lower-case certname glob without '/'", check: checkCertnamePattern}),
+					setvalidator.ValueStringsAre(stringCheck{description: "must be a lower-case certname glob of a-z, 0-9, '.', '_', '-' and *?[]\\!^", check: checkCertnamePattern}),
 				},
 			},
 			"label": schema.StringAttribute{
@@ -103,14 +103,14 @@ func (r *secretBackendRoleResource) Schema(_ context.Context, _ resource.SchemaR
 				},
 			},
 			"ttl": schema.Int64Attribute{
-				Description: "Lease TTL in seconds for tokens minted from this role. Required: the engine would otherwise fall back to the mount's default lease TTL (768h unless tuned), which pdbmux refuses. Must not exceed pdbmux's max_token_ttl (24h by default).",
+				Description: "Lease TTL in seconds for tokens minted from this role. Required: the engine would otherwise fall back to the mount's default lease TTL (768h unless tuned), which pdbmux refuses. Must not exceed the backend's max_token_ttl (24h by default); the engine enforces this on write, as the provider cannot check it across resources. Leases are not renewable.",
 				Required:    true,
 				Validators: []validator.Int64{
 					int64validator.AtLeast(1),
 				},
 			},
 			"max_ttl": schema.Int64Attribute{
-				Description: "Maximum lease TTL in seconds for tokens minted from this role. Omit to use the mount's max lease TTL. Must not be lower than ttl.",
+				Description: "Maximum lease TTL in seconds for tokens minted from this role. Omit to use the mount's max lease TTL. Must not be lower than ttl, nor exceed the backend's max_token_ttl (enforced by the engine on write).",
 				Optional:    true,
 				Validators: []validator.Int64{
 					int64validator.AtLeast(1),

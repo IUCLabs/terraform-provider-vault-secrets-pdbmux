@@ -3,12 +3,12 @@
 page_title: "pdbmux_secret_backend Resource - pdbmux"
 subcategory: ""
 description: |-
-  Mounts the pdbmux secrets engine and writes its config: the pdbmux base URL, admin token, optional CA certificate and request timeout.
+  Mounts the pdbmux secrets engine and writes its config: the pdbmux base URL, admin token, optional CA certificate, request timeout and pdbmux's max_token_ttl. Leases on minted tokens are not renewable.
 ---
 
 # pdbmux_secret_backend (Resource)
 
-Mounts the pdbmux secrets engine and writes its config: the pdbmux base URL, admin token, optional CA certificate and request timeout.
+Mounts the pdbmux secrets engine and writes its config: the pdbmux base URL, admin token, optional CA certificate, request timeout and pdbmux's max_token_ttl. Leases on minted tokens are not renewable.
 
 ## Example Usage
 
@@ -26,6 +26,9 @@ resource "pdbmux_secret_backend" "pdbmux" {
   default_lease_ttl_seconds = 900
   max_lease_ttl_seconds     = 3600
   request_timeout_seconds   = 30
+
+  # Match pdbmux's own max_token_ttl; role ttl/max_ttl must stay within it.
+  max_token_ttl = 86400
 }
 ```
 
@@ -35,15 +38,17 @@ resource "pdbmux_secret_backend" "pdbmux" {
 ### Required
 
 - `admin_token` (String, Sensitive) pdbmux admin token the engine authenticates with. Write-only; never read back.
-- `base_url` (String) Base URL of the pdbmux deployment (e.g. https://pdbmux.example.com).
+- `base_url` (String) Base URL of the pdbmux deployment (e.g. https://pdbmux.example.com). Must use https unless allow_insecure_http is true.
 - `path` (String) Mount path for the pdbmux secrets engine (e.g. "pdbmux").
 
 ### Optional
 
+- `allow_insecure_http` (Boolean) Permit an http:// base_url. The admin token and minted tokens then cross the network in clear text. Defaults to false.
 - `ca_cert` (String) PEM CA certificate used to verify pdbmux's TLS certificate. Omit to use the system trust store.
 - `default_lease_ttl_seconds` (Number) Default lease TTL in seconds for the mount. 0 uses the system default.
 - `description` (String) Human-readable description of the mount.
 - `max_lease_ttl_seconds` (Number) Maximum lease TTL in seconds for the mount. 0 uses the system default.
+- `max_token_ttl` (Number) pdbmux's max_token_ttl in seconds. The engine refuses role ttl/max_ttl above it and clamps minted TTLs to it. Set it to match the pdbmux deployment. Defaults to 86400 (24h).
 - `plugin` (String) Name of the plugin in the catalog to mount. Defaults to vault-plugin-secrets-pdbmux.
 - `request_timeout_seconds` (Number) HTTP timeout in seconds for calls from the engine to the pdbmux admin API. Defaults to 30.
 

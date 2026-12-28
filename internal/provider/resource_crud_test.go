@@ -31,6 +31,8 @@ func backendModel() secretBackendModel {
 		AdminToken:            types.StringValue("s3cret"),
 		CACert:                types.StringNull(),
 		RequestTimeoutSeconds: types.Int64Value(30),
+		AllowInsecureHTTP:     types.BoolValue(false),
+		MaxTokenTTL:           types.Int64Value(defaultMaxTokenTTL),
 	}
 }
 
@@ -60,6 +62,9 @@ func TestSecretBackendResourceCRUD(t *testing.T) {
 	if cfg["ca_cert"] != "" {
 		t.Errorf("ca_cert = %v, want \"\" when null", cfg["ca_cert"])
 	}
+	if cfg["allow_insecure_http"] != false || cfg["max_token_ttl"] != float64(defaultMaxTokenTTL) {
+		t.Errorf("allow_insecure_http/max_token_ttl = %v/%v", cfg["allow_insecure_http"], cfg["max_token_ttl"])
+	}
 
 	readResp := resource.ReadResponse{State: createResp.State}
 	r.Read(ctx, resource.ReadRequest{State: createResp.State}, &readResp)
@@ -80,8 +85,22 @@ func TestSecretBackendResourceCRUD(t *testing.T) {
 	if !got.CACert.IsNull() {
 		t.Errorf("ca_cert = %v, want null when unset", got.CACert)
 	}
+	if got.AllowInsecureHTTP.ValueBool() || got.MaxTokenTTL.ValueInt64() != defaultMaxTokenTTL {
+		t.Errorf("allow_insecure_http/max_token_ttl = %v/%v", got.AllowInsecureHTTP, got.MaxTokenTTL)
+	}
+
+	fv.data["pdbmux/config"]["max_token_ttl"] = 3600
+	fv.data["pdbmux/config"]["allow_insecure_http"] = true
+	driftResp := resource.ReadResponse{State: readResp.State}
+	r.Read(ctx, resource.ReadRequest{State: readResp.State}, &driftResp)
+	var drifted secretBackendModel
+	driftResp.State.Get(ctx, &drifted)
+	if drifted.MaxTokenTTL.ValueInt64() != 3600 || !drifted.AllowInsecureHTTP.ValueBool() {
+		t.Errorf("out-of-band change not surfaced: %v/%v", drifted.AllowInsecureHTTP, drifted.MaxTokenTTL)
+	}
 
 	updated := backendModel()
+	updated.MaxTokenTTL = types.Int64Value(7200)
 	updated.DefaultLeaseTTL = types.Int64Value(0)
 	updated.BaseURL = types.StringValue("https://pdbmux2.example.com")
 	updPlan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
@@ -96,6 +115,9 @@ func TestSecretBackendResourceCRUD(t *testing.T) {
 	}
 	if fv.mounts["pdbmux"].DefaultLeaseTTL != 0 {
 		t.Errorf("default lease ttl not reset")
+	}
+	if fv.data["pdbmux/config"]["max_token_ttl"] != float64(7200) || fv.data["pdbmux/config"]["allow_insecure_http"] != false {
+		t.Errorf("max_token_ttl/allow_insecure_http not rewritten: %v", fv.data["pdbmux/config"])
 	}
 	if fv.data["pdbmux/config"]["base_url"] != "https://pdbmux2.example.com" {
 		t.Errorf("config not rewritten: %v", fv.data["pdbmux/config"])

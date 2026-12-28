@@ -60,16 +60,23 @@ resource "pdbmux_secret_backend_role" "decomm" {
 
 Tokens are then minted with `vault read pdbmux/creds/decomm`.
 
-`ttl` is required on every role: without it the engine falls back to the
-mount's default lease TTL (768h unless tuned), which pdbmux refuses above its
-`max_token_ttl` (24h by default). Keep `ttl` within that limit.
+`base_url` must use `https`; set `allow_insecure_http = true` on the backend
+to permit `http` (the admin token and minted tokens then cross the network in
+clear text). This and `ca_cert` (a PEM bundle) are checked at plan time.
+
+`max_token_ttl` on the backend (seconds, default 86400) should match pdbmux's
+own `max_token_ttl`. Every role needs a `ttl`, and `ttl` and `max_ttl` must not
+exceed the backend's `max_token_ttl`. The provider cannot compare values across
+resources, so the engine enforces this when the role is written: keep roles
+within the backend's limit. Leases are not renewable; mint a new token instead.
 
 The provider checks roles at plan time the way the engine does on write:
 `operations` must be a subset of `ca-clean`, `clean`, `deactivate`, `delete`;
 `backends` and `certname_patterns` must be non-empty; patterns must be lower
-case Go `path.Match` globs without `/`; and with `ca-clean` or `clean` every
-pattern must be a literal certname or end in a literal domain of at least two
-labels (`*.example.com`, not `*` or `*.com`).
+case Go `path.Match` globs using only `a-z`, `0-9`, `.`, `_`, `-` and the glob
+characters `*?[]\!^`; and with `ca-clean` or `clean` every pattern must be a
+literal certname or end in a literal domain of at least two labels
+(`*.example.com`, not `*` or `*.com`).
 
 ## Development
 

@@ -10,6 +10,7 @@ import (
 	"github.com/hashicorp/terraform-plugin-framework/path"
 	"github.com/hashicorp/terraform-plugin-framework/resource"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema"
+	"github.com/hashicorp/terraform-plugin-framework/resource/schema/booldefault"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/int64default"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/planmodifier"
 	"github.com/hashicorp/terraform-plugin-framework/resource/schema/stringdefault"
@@ -19,11 +20,15 @@ import (
 )
 
 var (
-	_ resource.Resource                = &secretBackendResource{}
-	_ resource.ResourceWithImportState = &secretBackendResource{}
+	_ resource.Resource                   = &secretBackendResource{}
+	_ resource.ResourceWithImportState    = &secretBackendResource{}
+	_ resource.ResourceWithValidateConfig = &secretBackendResource{}
 )
 
-const defaultPluginType = "vault-plugin-secrets-pdbmux"
+const (
+	defaultPluginType  = "vault-plugin-secrets-pdbmux"
+	defaultMaxTokenTTL = 86400
+)
 
 type secretBackendResource struct {
 	client *vaultClient
@@ -39,6 +44,8 @@ type secretBackendModel struct {
 	AdminToken            types.String `tfsdk:"admin_token"`
 	CACert                types.String `tfsdk:"ca_cert"`
 	RequestTimeoutSeconds types.Int64  `tfsdk:"request_timeout_seconds"`
+	AllowInsecureHTTP     types.Bool   `tfsdk:"allow_insecure_http"`
+	MaxTokenTTL           types.Int64  `tfsdk:"max_token_ttl"`
 }
 
 func NewSecretBackendResource() resource.Resource {
@@ -51,7 +58,7 @@ func (r *secretBackendResource) Metadata(_ context.Context, req resource.Metadat
 
 func (r *secretBackendResource) Schema(_ context.Context, _ resource.SchemaRequest, resp *resource.SchemaResponse) {
 	resp.Schema = schema.Schema{
-		Description: "Mounts the pdbmux secrets engine and writes its config: the pdbmux base URL, admin token, optional CA certificate and request timeout.",
+		Description: "Mounts the pdbmux secrets engine and writes its config: the pdbmux base URL, admin token, optional CA certificate, request timeout and pdbmux's max_token_ttl. Leases on minted tokens are not renewable.",
 		Attributes: map[string]schema.Attribute{
 			"path": schema.StringAttribute{
 				Description: "Mount path for the pdbmux secrets engine (e.g. \"pdbmux\").",
@@ -88,8 +95,23 @@ func (r *secretBackendResource) Schema(_ context.Context, _ resource.SchemaReque
 				Default:     int64default.StaticInt64(0),
 			},
 			"base_url": schema.StringAttribute{
-				Description: "Base URL of the pdbmux deployment (e.g. https://pdbmux.example.com).",
+				Description: "Base URL of the pdbmux deployment (e.g. https://pdbmux.example.com). Must use https unless allow_insecure_http is true.",
 				Required:    true,
+			},
+			"allow_insecure_http": schema.BoolAttribute{
+				Description: "Permit an http:// base_url. The admin token and minted tokens then cross the network in clear text. Defaults to false.",
+				Optional:    true,
+				Computed:    true,
+				Default:     booldefault.StaticBool(false),
+			},
+			"max_token_ttl": schema.Int64Attribute{
+				Description: "pdbmux's max_token_ttl in seconds. The engine refuses role ttl/max_ttl above it and clamps minted TTLs to it. Set it to match the pdbmux deployment. Defaults to 86400 (24h).",
+				Optional:    true,
+				Computed:    true,
+				Default:     int64default.StaticInt64(defaultMaxTokenTTL),
+				Validators: []validator.Int64{
+					int64validator.AtLeast(1),
+				},
 			},
 			"admin_token": schema.StringAttribute{
 				Description: "pdbmux admin token the engine authenticates with. Write-only; never read back.",
@@ -101,6 +123,7 @@ func (r *secretBackendResource) Schema(_ context.Context, _ resource.SchemaReque
 				Optional:    true,
 				Validators: []validator.String{
 					stringvalidator.LengthAtLeast(1),
+					stringCheck{description: "must be a PEM certificate bundle", check: checkCACert},
 				},
 			},
 			"request_timeout_seconds": schema.Int64Attribute{
@@ -113,6 +136,17 @@ func (r *secretBackendResource) Schema(_ context.Context, _ resource.SchemaReque
 				},
 			},
 		},
+	}
+}
+
+func (r *secretBackendResource) ValidateConfig(ctx context.Context, req resource.ValidateConfigRequest, resp *resource.ValidateConfigResponse) {
+	var m secretBackendModel
+	resp.Diagnostics.Append(req.Config.Get(ctx, &m)...)
+	if resp.Diagnostics.HasError() || m.BaseURL.IsNull() || m.BaseURL.IsUnknown() || m.AllowInsecureHTTP.IsUnknown() {
+		return
+	}
+	if err := checkBaseURL(m.BaseURL.ValueString(), m.AllowInsecureHTTP.ValueBool()); err != nil {
+		resp.Diagnostics.AddAttributeError(path.Root("base_url"), "Invalid base_url", err.Error())
 	}
 }
 
@@ -198,6 +232,12 @@ func (r *secretBackendResource) Read(ctx context.Context, req resource.ReadReque
 		if n, ok := toInt64(cfg["request_timeout_seconds"]); ok {
 			state.RequestTimeoutSeconds = types.Int64Value(n)
 		}
+		if v, ok := cfg["allow_insecure_http"].(bool); ok {
+			state.AllowInsecureHTTP = types.BoolValue(v)
+		}
+		if n, ok := toInt64(cfg["max_token_ttl"]); ok {
+			state.MaxTokenTTL = types.Int64Value(n)
+		}
 		if v, _ := cfg["ca_cert"].(string); v != "" || !state.CACert.IsNull() {
 			state.CACert = types.StringValue(v)
 		}
@@ -259,6 +299,8 @@ func (r *secretBackendResource) configData(m secretBackendModel) map[string]inte
 		"admin_token":             m.AdminToken.ValueString(),
 		"ca_cert":                 m.CACert.ValueString(),
 		"request_timeout_seconds": m.RequestTimeoutSeconds.ValueInt64(),
+		"allow_insecure_http":     m.AllowInsecureHTTP.ValueBool(),
+		"max_token_ttl":           m.MaxTokenTTL.ValueInt64(),
 	}
 }
 

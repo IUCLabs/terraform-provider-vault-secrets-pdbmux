@@ -257,11 +257,34 @@ func TestCleanSafePattern(t *testing.T) {
 		"web..example.com":    false,
 		"db[0-9]":             false,
 		"*.EXAMPLE.com":       false,
-		"*.y.z.example":       false,
-		"[a-z].y.z.example":   false,
+		"*.y.z.example":       true,
+		"[a-z].y.z.example":   true,
 	} {
 		if got := cleanSafePattern(p); got != want {
 			t.Errorf("cleanSafePattern(%q) = %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestCheckCertnamePattern(t *testing.T) {
+	for p, wantErr := range map[string]bool{
+		"*":                    false,
+		"web01.example.com":    false,
+		"db[0-9].example.com":  false,
+		"db[!a-c]_x.example":   false,
+		"db[^a-c].example":     false,
+		`web\*.example.com`:    false,
+		"web?.example-1.com":   false,
+		"Web.example.com":      true,
+		"web/01":               true,
+		"web 01":               true,
+		"web@example.com":      true,
+		"web01.example.com:80": true,
+		"db[0-9.example.com":   true,
+		"":                     true,
+	} {
+		if got := checkCertnamePattern(p) != nil; got != wantErr {
+			t.Errorf("checkCertnamePattern(%q) error = %v, want %v", p, got, wantErr)
 		}
 	}
 }

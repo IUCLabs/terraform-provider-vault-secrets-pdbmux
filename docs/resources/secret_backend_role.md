@@ -27,8 +27,9 @@ resource "pdbmux_secret_backend_role" "decomm" {
   max_ttl           = 3600
 }
 
-# Deactivate any node, on a single backend. ttl is required and must stay
-# within pdbmux's max_token_ttl (24h by default).
+# Deactivate any node, on a single backend. ttl is required and, like max_ttl,
+# must stay within the backend's max_token_ttl (24h by default). The provider
+# cannot check that across resources; the engine refuses it on apply.
 resource "pdbmux_secret_backend_role" "staging_deactivate" {
   backend           = pdbmux_secret_backend.pdbmux.path
   name              = "staging-deactivate"
@@ -46,15 +47,15 @@ resource "pdbmux_secret_backend_role" "staging_deactivate" {
 
 - `backend` (String) Mount path of the pdbmux secrets engine.
 - `backends` (Set of String) pdbmux backend names a minted token may act on (non-empty). pdbmux refuses names it does not have configured when a token is minted.
-- `certname_patterns` (Set of String) Certname globs (Go path.Match syntax, lower case, no '/') a minted token may act on (non-empty).
+- `certname_patterns` (Set of String) Certname globs (Go path.Match syntax) a minted token may act on (non-empty). Lower case, using only a-z, 0-9, '.', '_', '-' and the glob characters *?[]\!^.
 - `name` (String) Name of the role. Lower case word characters, '.', '@' or '-'.
 - `operations` (Set of String) Operations a minted token may perform: a non-empty subset of ca-clean, clean, deactivate, delete. With ca-clean or clean, every certname pattern must be a literal certname or end in a literal domain of at least two labels (e.g. *.example.com).
-- `ttl` (Number) Lease TTL in seconds for tokens minted from this role. Required: the engine would otherwise fall back to the mount's default lease TTL (768h unless tuned), which pdbmux refuses. Must not exceed pdbmux's max_token_ttl (24h by default).
+- `ttl` (Number) Lease TTL in seconds for tokens minted from this role. Required: the engine would otherwise fall back to the mount's default lease TTL (768h unless tuned), which pdbmux refuses. Must not exceed the backend's max_token_ttl (24h by default); the engine enforces this on write, as the provider cannot check it across resources. Leases are not renewable.
 
 ### Optional
 
 - `label` (String) Default label recorded on minted tokens (at most 256 bytes, no control characters). Omit to have the engine generate vault-<role>-<random>.
-- `max_ttl` (Number) Maximum lease TTL in seconds for tokens minted from this role. Omit to use the mount's max lease TTL. Must not be lower than ttl.
+- `max_ttl` (Number) Maximum lease TTL in seconds for tokens minted from this role. Omit to use the mount's max lease TTL. Must not be lower than ttl, nor exceed the backend's max_token_ttl (enforced by the engine on write).
 
 ## Import
 
