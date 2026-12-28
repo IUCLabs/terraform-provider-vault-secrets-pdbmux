@@ -1,0 +1,264 @@
+package provider
+
+import (
+	"context"
+	"testing"
+
+	"github.com/hashicorp/terraform-plugin-framework/resource"
+	"github.com/hashicorp/terraform-plugin-framework/tfsdk"
+	"github.com/hashicorp/terraform-plugin-framework/types"
+	"github.com/hashicorp/terraform-plugin-go/tftypes"
+)
+
+func schemaOf(t *testing.T, r resource.Resource) (resource.SchemaResponse, tftypes.Type) {
+	t.Helper()
+	var resp resource.SchemaResponse
+	r.Schema(context.Background(), resource.SchemaRequest{}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("schema: %v", resp.Diagnostics)
+	}
+	return resp, resp.Schema.Type().TerraformType(context.Background())
+}
+
+func backendModel() secretBackendModel {
+	return secretBackendModel{
+		Path:                  types.StringValue("pdbmux"),
+		Plugin:                types.StringValue(defaultPluginType),
+		Description:           types.StringValue("pdbmux engine"),
+		DefaultLeaseTTL:       types.Int64Value(300),
+		MaxLeaseTTL:           types.Int64Value(0),
+		BaseURL:               types.StringValue("https://pdbmux.example.com"),
+		AdminToken:            types.StringValue("s3cret"),
+		CACert:                types.StringNull(),
+		RequestTimeoutSeconds: types.Int64Value(30),
+	}
+}
+
+func TestSecretBackendResourceCRUD(t *testing.T) {
+	ctx := context.Background()
+	fv, c := newFakeVault(t)
+	r := &secretBackendResource{client: c}
+	sch, typ := schemaOf(t, r)
+
+	plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	if d := plan.Set(ctx, backendModel()); d.HasError() {
+		t.Fatalf("plan.Set: %v", d)
+	}
+	createResp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &createResp)
+	if createResp.Diagnostics.HasError() {
+		t.Fatalf("create: %v", createResp.Diagnostics)
+	}
+	m := fv.mounts["pdbmux"]
+	if m == nil || m.Type != defaultPluginType || m.DefaultLeaseTTL != 300 {
+		t.Fatalf("mount = %+v", m)
+	}
+	cfg := fv.data["pdbmux/config"]
+	if cfg["base_url"] != "https://pdbmux.example.com" || cfg["admin_token"] != "s3cret" {
+		t.Errorf("config = %v", cfg)
+	}
+	if cfg["ca_cert"] != "" {
+		t.Errorf("ca_cert = %v, want \"\" when null", cfg["ca_cert"])
+	}
+
+	readResp := resource.ReadResponse{State: createResp.State}
+	r.Read(ctx, resource.ReadRequest{State: createResp.State}, &readResp)
+	if readResp.Diagnostics.HasError() {
+		t.Fatalf("read: %v", readResp.Diagnostics)
+	}
+	var got secretBackendModel
+	readResp.State.Get(ctx, &got)
+	if got.AdminToken.ValueString() != "s3cret" {
+		t.Errorf("admin_token should be preserved from state, got %q", got.AdminToken.ValueString())
+	}
+	if got.DefaultLeaseTTL.ValueInt64() != 300 || got.MaxLeaseTTL.ValueInt64() != 0 {
+		t.Errorf("lease ttls = %v/%v", got.DefaultLeaseTTL, got.MaxLeaseTTL)
+	}
+	if got.RequestTimeoutSeconds.ValueInt64() != 30 || got.BaseURL.ValueString() != "https://pdbmux.example.com" {
+		t.Errorf("read config = %+v", got)
+	}
+	if !got.CACert.IsNull() {
+		t.Errorf("ca_cert = %v, want null when unset", got.CACert)
+	}
+
+	updated := backendModel()
+	updated.DefaultLeaseTTL = types.Int64Value(0)
+	updated.BaseURL = types.StringValue("https://pdbmux2.example.com")
+	updPlan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	updPlan.Set(ctx, updated)
+	updResp := resource.UpdateResponse{State: readResp.State}
+	r.Update(ctx, resource.UpdateRequest{Plan: updPlan, State: readResp.State}, &updResp)
+	if updResp.Diagnostics.HasError() {
+		t.Fatalf("update: %v", updResp.Diagnostics)
+	}
+	if len(fv.tunes) != 1 || fv.tunes[0]["default_lease_ttl"] != "system" {
+		t.Errorf("tunes = %v, want one tune resetting default_lease_ttl to system", fv.tunes)
+	}
+	if fv.mounts["pdbmux"].DefaultLeaseTTL != 0 {
+		t.Errorf("default lease ttl not reset")
+	}
+	if fv.data["pdbmux/config"]["base_url"] != "https://pdbmux2.example.com" {
+		t.Errorf("config not rewritten: %v", fv.data["pdbmux/config"])
+	}
+
+	delResp := resource.DeleteResponse{State: updResp.State}
+	r.Delete(ctx, resource.DeleteRequest{State: updResp.State}, &delResp)
+	if delResp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", delResp.Diagnostics)
+	}
+	if _, ok := fv.mounts["pdbmux"]; ok {
+		t.Errorf("mount still present after delete")
+	}
+
+	goneResp := resource.ReadResponse{State: updResp.State}
+	r.Read(ctx, resource.ReadRequest{State: updResp.State}, &goneResp)
+	if !goneResp.State.Raw.IsNull() {
+		t.Errorf("read after delete should remove resource from state")
+	}
+}
+
+func TestSecretBackendResourceCreateConflict(t *testing.T) {
+	ctx := context.Background()
+	fv, c := newFakeVault(t)
+	fv.mounts["pdbmux"] = &fakeMount{Type: "kv"}
+	r := &secretBackendResource{client: c}
+	sch, typ := schemaOf(t, r)
+	plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	plan.Set(ctx, backendModel())
+	resp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &resp)
+	if !resp.Diagnostics.HasError() || resp.Diagnostics[0].Summary() != "mount path already in use" {
+		t.Errorf("diagnostics = %v, want mount path already in use", resp.Diagnostics)
+	}
+}
+
+func TestSecretBackendRoleResourceCRUD(t *testing.T) {
+	ctx := context.Background()
+	fv, c := newFakeVault(t)
+	r := &secretBackendRoleResource{client: c}
+	sch, typ := schemaOf(t, r)
+
+	m := baseRole(t)
+	m.Operations = setOf(t, "deactivate", "ca-clean")
+	m.Label = types.StringValue("janitor")
+	m.MaxTTL = types.Int64Value(3600)
+
+	plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	if d := plan.Set(ctx, m); d.HasError() {
+		t.Fatalf("plan.Set: %v", d)
+	}
+	createResp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &createResp)
+	if createResp.Diagnostics.HasError() {
+		t.Fatalf("create: %v", createResp.Diagnostics)
+	}
+	stored := fv.data["pdbmux/roles/janitor"]
+	if stored == nil || len(toStringSlice(stored["operations"])) != 2 || stored["label"] != "janitor" {
+		t.Fatalf("stored role = %v", stored)
+	}
+
+	var got secretBackendRoleModel
+	createResp.State.Get(ctx, &got)
+	if !got.Operations.Equal(m.Operations) || !got.Backends.Equal(m.Backends) || !got.CertnamePatterns.Equal(m.CertnamePatterns) {
+		t.Errorf("state = %+v", got)
+	}
+	if got.TTL.ValueInt64() != 900 || got.MaxTTL.ValueInt64() != 3600 || got.Label.ValueString() != "janitor" {
+		t.Errorf("state ttl/max_ttl/label = %v/%v/%v", got.TTL, got.MaxTTL, got.Label)
+	}
+
+	m.Backends = setOf(t, "pdb-a", "pdb-b")
+	m.Label = types.StringNull()
+	m.MaxTTL = types.Int64Null()
+	updPlan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	updPlan.Set(ctx, m)
+	updResp := resource.UpdateResponse{State: createResp.State}
+	r.Update(ctx, resource.UpdateRequest{Plan: updPlan, State: createResp.State}, &updResp)
+	if updResp.Diagnostics.HasError() {
+		t.Fatalf("update: %v", updResp.Diagnostics)
+	}
+	stored = fv.data["pdbmux/roles/janitor"]
+	if b := sortedStrings(stored["backends"]); len(b) != 2 || b[0] != "pdb-a" || b[1] != "pdb-b" {
+		t.Errorf("backends after update = %v", b)
+	}
+	if stored["label"] != "" || stored["max_ttl"] != float64(0) {
+		t.Errorf("label/max_ttl after removal = %v/%v, want cleared", stored["label"], stored["max_ttl"])
+	}
+	updResp.State.Get(ctx, &got)
+	if !got.Label.IsNull() || !got.MaxTTL.IsNull() {
+		t.Errorf("state label/max_ttl = %v/%v, want null", got.Label, got.MaxTTL)
+	}
+
+	delResp := resource.DeleteResponse{State: updResp.State}
+	r.Delete(ctx, resource.DeleteRequest{State: updResp.State}, &delResp)
+	if delResp.Diagnostics.HasError() {
+		t.Fatalf("delete: %v", delResp.Diagnostics)
+	}
+	if _, ok := fv.data["pdbmux/roles/janitor"]; ok {
+		t.Errorf("role still present after delete")
+	}
+	goneResp := resource.ReadResponse{State: updResp.State}
+	r.Read(ctx, resource.ReadRequest{State: updResp.State}, &goneResp)
+	if !goneResp.State.Raw.IsNull() {
+		t.Errorf("read after delete should remove resource from state")
+	}
+}
+
+func TestSecretBackendRoleImportState(t *testing.T) {
+	ctx := context.Background()
+	r := &secretBackendRoleResource{}
+	sch, typ := schemaOf(t, r)
+	resp := resource.ImportStateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: "team/pdbmux/roles/janitor"}, &resp)
+	if resp.Diagnostics.HasError() {
+		t.Fatalf("import: %v", resp.Diagnostics)
+	}
+	var got secretBackendRoleModel
+	resp.State.Get(ctx, &got)
+	if got.Backend.ValueString() != "team/pdbmux" || got.Name.ValueString() != "janitor" {
+		t.Errorf("imported = %q/%q", got.Backend.ValueString(), got.Name.ValueString())
+	}
+
+	bad := resource.ImportStateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.ImportState(ctx, resource.ImportStateRequest{ID: "janitor"}, &bad)
+	if !bad.Diagnostics.HasError() {
+		t.Errorf("import of malformed ID should fail")
+	}
+}
+
+func TestSecretBackendResourceCACert(t *testing.T) {
+	ctx := context.Background()
+	fv, c := newFakeVault(t)
+	r := &secretBackendResource{client: c}
+	sch, typ := schemaOf(t, r)
+
+	m := backendModel()
+	m.CACert = types.StringValue("-----BEGIN CERTIFICATE-----")
+	plan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	plan.Set(ctx, m)
+	createResp := resource.CreateResponse{State: tfsdk.State{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}}
+	r.Create(ctx, resource.CreateRequest{Plan: plan}, &createResp)
+	if createResp.Diagnostics.HasError() {
+		t.Fatalf("create: %v", createResp.Diagnostics)
+	}
+
+	fv.data["pdbmux/config"]["ca_cert"] = "-----BEGIN CERTIFICATE-----changed"
+	readResp := resource.ReadResponse{State: createResp.State}
+	r.Read(ctx, resource.ReadRequest{State: createResp.State}, &readResp)
+	var got secretBackendModel
+	readResp.State.Get(ctx, &got)
+	if got.CACert.ValueString() != "-----BEGIN CERTIFICATE-----changed" {
+		t.Errorf("ca_cert = %v, want the engine's value so drift shows", got.CACert)
+	}
+
+	m.CACert = types.StringNull()
+	updPlan := tfsdk.Plan{Schema: sch.Schema, Raw: tftypes.NewValue(typ, nil)}
+	updPlan.Set(ctx, m)
+	updResp := resource.UpdateResponse{State: readResp.State}
+	r.Update(ctx, resource.UpdateRequest{Plan: updPlan, State: readResp.State}, &updResp)
+	if updResp.Diagnostics.HasError() {
+		t.Fatalf("update: %v", updResp.Diagnostics)
+	}
+	if fv.data["pdbmux/config"]["ca_cert"] != "" {
+		t.Errorf("ca_cert = %v, want \"\" after removal", fv.data["pdbmux/config"]["ca_cert"])
+	}
+}
